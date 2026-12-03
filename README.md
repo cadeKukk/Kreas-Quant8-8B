@@ -65,6 +65,46 @@ Model parameters: 8,190,735,360 (8.19 billion)
 
 The 254 quantized layers are the seven projection matrices in each of the 36 blocks, plus the token embedding and the output head. Each stores its weights as packed 32-bit words with one scale and one bias per group of 64 values. The normalization weights stay in `bfloat16`.
 
+## Inside the model
+
+How text passes through the layers named in the weight files. The order comes from the Qwen3 model code in mlx-lm 0.32.2 (`mlx_lm/models/qwen3.py`); the sizes come from `config.json` and the shard headers.
+
+```mermaid
+flowchart TD
+    T["Token IDs"] --> E["embed_tokens: 151,936 × 4,096"]
+    E --> N1
+    subgraph B["Decoder block, repeated 36 times"]
+        N1["input_layernorm (RMSNorm)"] --> QKV["q_proj 4,096 → 4,096 (32 heads × 128)<br/>k_proj, v_proj 4,096 → 1,024 (8 heads × 128)"]
+        QKV --> QK["q_norm, k_norm (RMSNorm on each head)<br/>then RoPE (YaRN, factor 4)"]
+        QK --> ATT["Attention: each key/value head<br/>is shared by 4 query heads"]
+        ATT --> O["o_proj 4,096 → 4,096"]
+        O --> R1["h = block input + attention output"]
+        R1 --> N2["post_attention_layernorm (RMSNorm)"]
+        N2 --> MLP["gate_proj, up_proj 4,096 → 12,288<br/>SiLU(gate) × up"]
+        MLP --> D["down_proj 12,288 → 4,096"]
+        D --> R2["block output = h + MLP output"]
+    end
+    R2 --> N["norm (RMSNorm)"]
+    N --> H["lm_head 4,096 → 151,936"]
+    H --> S["A score for every token in the vocabulary"]
+```
+
+The output head has its own weights (`tie_word_embeddings` is false), so the embedding and the head are stored separately.
+
+### How a quantized layer is stored
+
+Each 32-bit word holds four 8-bit values, so a packed weight is a quarter as wide as the layer's input. There is one scale and one bias for every 64 inputs. Shapes as the shard headers list them (rows are outputs, columns are inputs):
+
+| Layer | Full shape | Packed weight (U32) | Scales and biases (BF16, each) |
+| --- | --- | --- | --- |
+| `q_proj`, `o_proj` | 4,096 × 4,096 | 4,096 × 1,024 | 4,096 × 64 |
+| `k_proj`, `v_proj` | 1,024 × 4,096 | 1,024 × 1,024 | 1,024 × 64 |
+| `gate_proj`, `up_proj` | 12,288 × 4,096 | 12,288 × 1,024 | 12,288 × 64 |
+| `down_proj` | 4,096 × 12,288 | 4,096 × 3,072 | 4,096 × 192 |
+| `embed_tokens`, `lm_head` | 151,936 × 4,096 | 151,936 × 1,024 | 151,936 × 64 |
+
+The parameter count adds up from these shapes: 36 blocks × 192,937,984 in the projections, plus 1,244,659,712 in the embedding and head, plus 308,224 in the normalization weights (two of 4,096 and two of 128 per block, and the final 4,096), gives 8,190,735,360.
+
 ## What the files specify
 
 | Setting | Value |
