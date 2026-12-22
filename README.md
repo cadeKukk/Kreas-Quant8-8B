@@ -25,7 +25,7 @@ Four runs of this command gave the same text each time:
 
 This is one short prompt on one machine. It shows the files load and generate; it is not a benchmark of answer quality.
 
-The model writes its reasoning between `<think>` and `</think>` before the answer. The chat template in `tokenizer_config.json` wraps turns in `<｜User｜>` and `<｜Assistant｜>` and drops the think block from earlier assistant turns.
+The model writes its reasoning between `<think>` and `</think>` before the answer. [What the model reads](#what-the-model-reads) shows the prompt it is given.
 
 ## Inspect the configuration
 
@@ -64,6 +64,55 @@ Model parameters: 8,190,735,360 (8.19 billion)
 ```
 
 The 254 quantized layers are the seven projection matrices in each of the 36 blocks, plus the token embedding and the output head. Each stores its weights as packed 32-bit words with one scale and one bias per group of 64 values. The normalization weights stay in `bfloat16`.
+
+## What the model reads
+
+The chat template in `tokenizer_config.json` turns a list of messages into one string. This prints that string for a short conversation. Run it from the repository folder; it needs `pip install jinja2` but no weights:
+
+```python
+import json
+from jinja2 import Template
+
+cfg = json.load(open("tokenizer_config.json"))
+messages = [
+    {"role": "system", "content": "Be brief."},
+    {"role": "user", "content": "Hi"},
+    {"role": "assistant", "content": "<think>\nA greeting.\n</think>\nHello!"},
+    {"role": "user", "content": "Why is the sky blue?"},
+]
+print(Template(cfg["chat_template"]).render(
+    messages=messages, bos_token=cfg["bos_token"], add_generation_prompt=True))
+```
+
+```text
+<｜begin▁of▁sentence｜>Be brief.<｜User｜>Hi<｜Assistant｜>
+Hello!<｜end▁of▁sentence｜><｜User｜>Why is the sky blue?<｜Assistant｜>
+```
+
+- The system message goes straight after the start token with no marker of its own. Several system messages are joined by a blank line and moved to the front, wherever they were in the list.
+- Every user turn ends with `<｜Assistant｜>`, so a prompt that ends on a user turn is the same with `add_generation_prompt` on or off.
+- Everything up to `</think>` is cut from earlier assistant turns. The line break after it stays, which is why `Hello!` starts on a new line.
+
+The markers are single tokens in the vocabulary:
+
+| Token | ID |
+| --- | --- |
+| `<｜begin▁of▁sentence｜>` | 151643 |
+| `<｜end▁of▁sentence｜>` (also the padding token) | 151645 |
+| `<think>`, `</think>` | 151667, 151668 |
+| `<｜User｜>`, `<｜Assistant｜>` | 151669, 151670 |
+
+The question in the recorded run comes to 14 tokens this way: the start token, `<｜User｜>`, 11 for the text and `<｜Assistant｜>`. That matches the prompt count in [sample-run.txt](docs/sample-run.txt).
+
+### Tool calls
+
+The template can write past tool calls and their results into the prompt, with three limits:
+
+- It never reads a `tools` list, so tool definitions passed to it are left out. Describe the tools in the system message instead.
+- Its tool markers, such as `<｜tool▁calls▁begin｜>`, are not in the vocabulary. The tokenizer splits each one into 8 or 11 ordinary tokens.
+- An assistant message that only calls a tool needs `"content": ""`. With `None`, the template stops with a `TypeError`.
+
+Tool use has not been tried with the model itself.
 
 ## Inside the model
 
@@ -116,6 +165,8 @@ The parameter count adds up from these shapes: 36 blocks × 192,937,984 in the p
 | Declared tensor dtype | `bfloat16` |
 | RoPE scaling | YaRN, factor 4, original limit 32,768 |
 | Tied embeddings | No |
+
+`rope_scaling` also sets `attn_factor` to 0.8782, which mlx-lm 0.32.2 never reads. Its YaRN code multiplies the queries and keys by 0.1 × ln(4) + 1 = 1.1386, and 0.8782 is the reciprocal of that number. A runtime that does read the key may therefore scale attention differently.
 
 The position limit is a configuration value. This repository has no benchmark results validating output quality at that length.
 
